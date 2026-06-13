@@ -1,0 +1,7 @@
+.venv/
+libs/
+__pycache__/
+*.pyc
+model_output/
+.git/
+.gitignore

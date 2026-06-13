@@ -1,0 +1,26 @@
+services:
+  mcs-api:
+    build: .
+    ports:
+      - "8000:8000"
+    container_name: mcs_xgboost_api
+    environment:
+      MCS_BASE_URL: "${MCS_BASE_URL:-}"
+      MCS_CALLBACK_URL: "${MCS_CALLBACK_URL:-}"
+      MCS_CALLBACK_TOKEN: "${MCS_CALLBACK_TOKEN:-}"
+      MCS_MODEL_VERSION: "${MCS_MODEL_VERSION:-MCS_XGBOOST_V1}"
+      MCS_CALLBACK_TIMEOUT_SECONDS: "${MCS_CALLBACK_TIMEOUT_SECONDS:-10}"
+
+  ngrok:
+    image: ngrok/ngrok:latest
+    restart: always
+    environment:
+      NGROK_AUTHTOKEN: "39xmyH2H46B5vhegj5k0P5Lz6Vr_4C8opSgBERNVsM8XzK2ea"
+    command:
+      - "http"
+      - "--domain=undappled-deliriously-yukiko.ngrok-free.dev"
+      - "mcs-api:8000"
+    ports:
+      - "4040:4040"
+    depends_on:
+      - mcs-api
