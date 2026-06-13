@@ -1,120 +1,94 @@
-# MCS Scoring API
+# MCS Lumbera - Member Credit Scoring API
 
-Project ini adalah API `Member Credit Scoring (MCS)` berbasis `XGBoost` yang menghasilkan skor kelayakan kredit pada rentang `300-850`. Input scoring disusun dari lima domain utama penilaian anggota, lalu model mengubah kombinasi sinyal tersebut menjadi probabilitas kelayakan dan skor akhir yang siap dipakai oleh sistem lain.
+XGBoost-based credit scoring API for cooperative member evaluation. Produces scores in the range 300-850 across five assessment domains, with automatic callback integration for downstream systems.
 
-## Konsep Scoring
+---
 
-MCS di project ini mengikuti pendekatan `5 domain`:
+## Table of Contents
 
-1. `Character`
-   Menilai perilaku dan kedisiplinan anggota dari histori transaksi dan risiko keterlambatan.
-   Fitur utamanya:
-   `active_transaction_months_12m`, `average_days_past_due_12m`, `average_sync_delay_seconds_12m`, `character_score_rule`
+- [Overview](#overview)
+- [Scoring Domains](#scoring-domains)
+- [Technical Architecture](#technical-architecture)
+- [Training Pipeline](#training-pipeline)
+- [API Reference](#api-reference)
+- [Score Interpretation](#score-interpretation)
+- [Callback System](#callback-system)
+- [Deployment](#deployment)
+- [Project Structure](#project-structure)
+- [Configuration](#configuration)
 
-2. `Capacity`
-   Menilai kemampuan anggota dalam mengelola kewajiban pinjaman dan aktivitas penarikan dana.
-   Fitur utamanya:
-   `active_loan_count`, `completed_loan_count`, `cash_withdrawal_total_12m`, `capacity_score_rule`
+---
 
-3. `Capital`
-   Menilai kekuatan modal dan kestabilan saldo simpanan anggota.
-   Fitur utamanya:
-   `average_saving_balance_3m`, `average_saving_balance_6m`, `capital_score_rule`
+## Overview
 
-4. `Conditions`
-   Menilai kondisi usaha dan konteks ekonomi anggota berdasarkan sektor usaha dan pekerjaan.
-   Fitur utamanya:
-   `business_sector_code`, `business_sector_risk_score`, `occupation_code`, `conditions_score_rule`
+MCS Lumbera is a production-grade credit scoring service that evaluates cooperative member creditworthiness using an XGBoost classifier calibrated with isotonic regression. The system transforms raw member profile data across five domains into a final credit score, eligibility probability, and risk grade.
 
-5. `Collateral`
-   Menilai dukungan agunan dan aset yang dapat memperkuat profil risiko anggota.
-   Fitur utamanya:
-   `collateral_data_available`, `collateral_value`, `asset_data_available`, `asset_coverage_ratio`, `collateral_score_rule`
+The scoring engine is exposed as a FastAPI HTTP service, designed for containerized deployment with support for asynchronous callback delivery to partner systems.
 
-Secara bisnis, lima domain ini merepresentasikan cara berpikir credit scoring koperasi: apakah anggota disiplin, mampu bayar, punya modal, berada dalam kondisi usaha yang masuk akal, dan memiliki dukungan aset atau agunan.
+---
 
-## Cara Kerja Model
+## Scoring Domains
 
-Alur scoring di project ini:
+Scores are derived from five assessment domains, reflecting cooperative credit evaluation principles:
 
-1. Input API diterima sebagai satu profil anggota.
-2. Kolom kategori seperti `business_sector_code` dan `occupation_code` diubah menjadi `one-hot encoding`.
-3. Fitur diselaraskan dengan struktur fitur saat training.
-4. Model `XGBoost` memprediksi probabilitas kelayakan.
-5. Probabilitas tersebut dikalibrasi menggunakan `isotonic calibration`.
-6. Nilai probabilitas akhir dikonversi menjadi skor `300-850`.
+| Domain | Weight (Rule-Based Benchmark) | Key Features |
+|--------|------------------------------|--------------|
+| Character | 25% | Transaction history, payment discipline, sync delays |
+| Capacity | 25% | Active loans, completed loans, cash withdrawals |
+| Capital | 20% | Average savings balance (3m, 6m) |
+| Conditions | 15% | Business sector, occupation, sector risk |
+| Collateral | 15% | Collateral value, asset coverage ratio |
 
-Output API terdiri dari:
+The rule-based benchmark (`mcs_rule_score`) is computed as a weighted composite of these domains but is used only for model evaluation comparison, not as a training feature.
 
-- `score`
-  Skor akhir MCS dalam bilangan bulat `300-850`.
-- `probability`
-  Probabilitas kelayakan dalam rentang `0.0-1.0`.
-- `eligible`
-  Status biner sederhana. Saat ini `true` jika `probability >= 0.5`.
+---
 
-## Benchmark Rule-Based
+## Technical Architecture
 
-Selain model machine learning, dataset contoh di project ini juga memiliki `mcs_rule_score` sebagai pembanding rule-based. Skor benchmark ini dibentuk dari agregasi lima domain berikut:
+- **API Framework**: FastAPI (Python 3.12)
+- **ML Model**: XGBoost Classifier with isotonic probability calibration via `CalibratedClassifierCV`
+- **Score Calculation**: `score = 300 + (calibrated_probability * 550)`, clipped to [300, 850]
+- **Input Processing**: One-hot encoding for categorical fields (`business_sector_code`, `occupation_code`)
 
-```text
-Character  = 25%
-Capacity   = 25%
-Capital    = 20%
-Conditions = 15%
-Collateral = 15%
-```
+---
 
-Rumus benchmark:
+## Training Pipeline
 
-```text
-mcs_rule_score =
-  character_score_rule  * 0.25 +
-  capacity_score_rule   * 0.25 +
-  capital_score_rule    * 0.20 +
-  conditions_score_rule * 0.15 +
-  collateral_score_rule * 0.15
-```
+The training pipeline (`train_mcs_model.py`) executes eight sequential stages:
 
-Skor rule-based ini tidak dipakai sebagai feature training. Nilainya hanya dipakai untuk pembanding performa model.
+1. **Data Loading** -- Loads CSV, filters READY samples, sorts chronologically
+2. **Feature Engineering** -- One-hot encoding, numeric coercion, ID/management column exclusion
+3. **Time-Based Split** -- 70% train / 15% validation / 15% test (chronological, no shuffle)
+4. **Model Training** -- XGBoost with `scale_pos_weight` for class imbalance, early stopping
+5. **Calibration** -- Isotonic regression on validation set, converting raw probabilities to calibrated scores
+6. **Evaluation** -- ROC-AUC, PR-AUC, accuracy comparison against rule-based benchmark
+7. **Interpretation** -- SHAP TreeExplainer feature importance (falls back to XGBoost built-in)
+8. **Export** -- Model JSON, calibrator pickle, feature columns, training metadata
 
-## Interpretasi Skor
+Artifacts are written to the `model_output/` directory.
 
-Interpretasi praktis yang bisa dipakai:
+---
 
-- `750-850` (`AA`)
-  Sangat Baik. Risiko kredit sangat rendah.
-- `680-749` (`A`)
-  Baik. Risiko kredit rendah.
-- `580-679` (`B`)
-  Cukup. Risiko kredit moderat.
-- `480-579` (`C`)
-  Perlu Perhatian. Risiko kredit cukup tinggi.
-- `300-479` (`D`)
-  Buruk. Risiko kredit tinggi.
-
-Rentang ini adalah panduan operasional. Kebijakan final tetap bisa disesuaikan oleh koperasi, misalnya threshold approval, kebutuhan review manual, atau penambahan aturan mitigasi risiko.
-
-## Endpoint API
+## API Reference
 
 ### `GET /health`
 
-Health check sederhana.
+Health check endpoint.
 
-Contoh respons:
-
+**Response:**
 ```json
 {
   "status": "ok"
 }
 ```
 
+---
+
 ### `GET /predict`
 
-Endpoint informasional untuk preview link atau pengecekan manual ringan. Scoring tetap dilakukan lewat `POST /predict`.
+Informational endpoint. Returns guidance for using the scoring service.
 
-Contoh respons:
-
+**Response:**
 ```json
 {
   "message": "Use POST /predict with a JSON body to get a score.",
@@ -122,43 +96,41 @@ Contoh respons:
 }
 ```
 
+---
+
 ### `POST /predict`
 
-Menghasilkan skor MCS untuk satu anggota.
+Accepts a member profile and returns the computed MCS score.
 
-Jika `request_id`, `member_id`, dan URL callback tersedia, API akan langsung mengirim `PATCH` callback ke endpoint internal setelah scoring selesai.
-
-Contoh request:
-
+**Request Body:**
 ```json
 {
   "request_id": "bbec85bb-f6e2-4edf-a97a-9980a0ea0dc2",
   "member_id": "9955c511-6b04-469a-a22f-4460501dd893",
   "active_loan_count": 1,
-  "active_transaction_months_12m": 12,
-  "asset_coverage_ratio": 1.5,
+  "active_transaction_months_12m": 11,
+  "asset_coverage_ratio": 3.0,
   "asset_data_available": 1,
-  "average_days_past_due_12m": 0,
-  "average_saving_balance_3m": 2500000,
-  "average_saving_balance_6m": 2200000,
-  "average_sync_delay_seconds_12m": 120,
-  "business_sector_code": "TRADE",
-  "business_sector_risk_score": 0.2,
-  "capacity_score_rule": 75,
-  "capital_score_rule": 70,
-  "cash_withdrawal_total_12m": 5000000,
-  "character_score_rule": 80,
+  "average_days_past_due_12m": 1.25,
+  "average_saving_balance_3m": 1950000.0,
+  "average_saving_balance_6m": 1850000.0,
+  "average_sync_delay_seconds_12m": 7200.0,
+  "business_sector_code": "AGRICULTURE",
+  "business_sector_risk_score": 78.0,
+  "capacity_score_rule": 84.0,
+  "capital_score_rule": 86.0,
+  "cash_withdrawal_total_12m": 150000,
+  "character_score_rule": 82.0,
   "collateral_data_available": 1,
-  "collateral_score_rule": 65,
-  "collateral_value": 10000000,
-  "completed_loan_count": 2,
-  "conditions_score_rule": 72,
-  "occupation_code": "TRADER"
+  "collateral_score_rule": 85.0,
+  "collateral_value": 7000000,
+  "completed_loan_count": 1,
+  "conditions_score_rule": 76.0,
+  "occupation_code": "FARMER"
 }
 ```
 
-Contoh respons:
-
+**Response:**
 ```json
 {
   "score": 713,
@@ -178,8 +150,35 @@ Contoh respons:
 }
 ```
 
-Payload callback yang dikirim:
+**Response Fields:**
+| Field | Type | Description |
+|-------|------|-------------|
+| `score` | int | Final MCS score in range 300-850 |
+| `probability` | float | Calibrated eligibility probability (0.0-1.0) |
+| `eligible` | bool | `true` when probability >= 0.5 |
+| `callback` | object | Status of callback delivery (if applicable) |
 
+---
+
+## Score Interpretation
+
+| Range | Grade | Description |
+|-------|-------|-------------|
+| 750-850 | AA | Very Low Risk. Excellent payment history, stable savings, low installment ratio. |
+| 680-749 | A | Low Risk. Good member profile with stable financial condition. |
+| 580-679 | B | Moderate Risk. Adequate profile requires ongoing monitoring. |
+| 480-579 | C | High Risk. Member profile needs attention. |
+| 300-479 | D | Very High Risk. Requires comprehensive evaluation. |
+
+These thresholds serve as operational guidelines. Final approval policies may be adjusted by the cooperative, including custom approval thresholds, manual review triggers, or additional risk mitigation rules.
+
+---
+
+## Callback System
+
+When both `request_id` and `member_id` are provided in the scoring request, the API delivers the result asynchronously via HTTP PATCH to a configurable callback endpoint.
+
+**Callback Payload:**
 ```json
 {
   "request_id": "bbec85bb-f6e2-4edf-a97a-9980a0ea0dc2",
@@ -194,75 +193,88 @@ Payload callback yang dikirim:
 }
 ```
 
-## Menjalankan Project
+**Callback URL Resolution:**
+- If `MCS_CALLBACK_URL` is set, it is used directly.
+- Otherwise, if `MCS_BASE_URL` is set, the URL is derived as `{MCS_BASE_URL}/internal/mcs/callback`.
+- An `Authorization: Bearer` header is included only if `MCS_CALLBACK_TOKEN` is configured.
 
-## Struktur Project
+---
 
-Struktur API sekarang dipisah per tanggung jawab agar lebih mudah dirawat:
+## Deployment
 
-```text
-app.py
-mcs_api/
-  __init__.py
-  main.py         # routing FastAPI
-  config.py       # environment dan path artifact
-  schemas.py      # request/response schema
-  scoring.py      # load artifact, preprocessing, scoring logic
-  callbacks.py    # pengiriman callback ke backend lain
-  utils.py        # helper kompatibilitas kecil
-train_mcs_model.py
-generate_sample_data.py
-```
-
-`app.py` sengaja dibuat tipis sebagai entrypoint supaya command lama seperti `uvicorn app:app` tetap bisa dipakai.
-
-Dengan Docker:
+### Docker Compose (Recommended)
 
 ```bash
 docker compose up -d --build
 ```
 
-Environment callback opsional:
+This starts both the MCS API service and an ngrok tunnel for external access.
+
+### Local Development
 
 ```bash
-MCS_BASE_URL=https://your-backend/api/v1
-MCS_CALLBACK_URL=https://your-backend/api/v1/internal/mcs/callback
-MCS_MODEL_VERSION=MCS_XGBOOST_V1
-MCS_CALLBACK_TIMEOUT_SECONDS=10
+pip install -r requirements.txt
+python train_mcs_model.py
+uvicorn app:app --host 0.0.0.0 --port 8000
 ```
 
-Catatan:
-- Jika `MCS_CALLBACK_URL` kosong tetapi `MCS_BASE_URL` terisi, API akan otomatis mengirim callback ke `${MCS_BASE_URL}/internal/mcs/callback`.
-- Header `Authorization` hanya akan dikirim jika `MCS_CALLBACK_TOKEN` diisi. Jika kosong, callback tetap dikirim tanpa bearer token.
-- Simpan konfigurasi ini di file `.env` agar terbaca oleh Docker Compose saat container dijalankan ulang.
+### Docker Only
 
-API lokal:
-
-```text
-http://127.0.0.1:8000
+```bash
+docker build -t mcs-api .
+docker run -p 8000:8000 mcs-api
 ```
 
-Health check:
+### Testing the API
 
 ```bash
 curl http://127.0.0.1:8000/health
-```
 
-Predict:
-
-```bash
 curl -X POST http://127.0.0.1:8000/predict \
   -H "Content-Type: application/json" \
   -d @example.json
 ```
 
-## Catatan Implementasi
+---
 
-- Model dilatih dari `mcs_sample.csv` menggunakan `train_mcs_model.py`.
-- Artifact model disimpan di folder `model_output/`.
-- API memuat artifact tersebut saat startup melalui `app.py`.
-- Jika `SHAP` tidak tersedia, training akan fallback ke feature importance bawaan `XGBoost`.
+## Project Structure
 
-## Ringkasan
+```
+app.py                       # Entry point (uvicorn-compatible)
+mcs_api/
+  __init__.py
+  main.py                    # FastAPI routing and endpoint definitions
+  config.py                  # Environment configuration and artifact paths
+  schemas.py                 # Pydantic request/response models
+  scoring.py                 # Model artifact loading, preprocessing, scoring logic
+  callbacks.py               # Asynchronous callback delivery to backend systems
+  utils.py                   # Compatibility helpers
+train_mcs_model.py           # Full ML training pipeline (8 stages)
+generate_sample_data.py      # Sample data generation for development
+mcs_sample.csv               # Generated sample dataset
+example.json                 # Example API request payload
+model_output/                # Trained model artifacts (generated)
+  mcs_xgboost_model.json
+  mcs_calibrator.pkl
+  feature_columns.json
+  model_metadata.json
+Dockerfile                   # Container build definition
+docker-compose.yml           # Multi-service orchestration (API + ngrok)
+requirements.txt             # Python dependencies
+```
 
-Secara singkat, scoring ini bukan sekadar rata-rata lima domain. Lima domain dipakai sebagai struktur bisnis input, lalu model machine learning belajar pola hubungan antar-domain tersebut untuk menghasilkan skor akhir yang lebih adaptif daripada rule-based scoring statis.
+---
+
+## Configuration
+
+All configuration is handled through environment variables:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MCS_BASE_URL` | (none) | Base URL of the target backend for callback derivation |
+| `MCS_CALLBACK_URL` | (none) | Full callback endpoint URL (overrides base URL) |
+| `MCS_CALLBACK_TOKEN` | (none) | Bearer token for callback authentication |
+| `MCS_MODEL_VERSION` | `MCS_XGBOOST_V1` | Model version identifier included in callback payload |
+| `MCS_CALLBACK_TIMEOUT_SECONDS` | `10` | HTTP timeout for callback requests |
+
+Variables can be defined in a `.env` file for Docker Compose environments.
